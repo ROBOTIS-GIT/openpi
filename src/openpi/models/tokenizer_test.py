@@ -9,6 +9,8 @@ def test_tokenize():
 
     assert tokens.shape == (10,)
     assert masks.shape == (10,)
+    decoded = tokenizer.decode(tokens, masks)
+    assert isinstance(decoded, str)
 
 
 def test_fast_tokenizer():

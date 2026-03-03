@@ -9,6 +9,7 @@ import numpy as np
 from openpi_client import image_tools
 
 from openpi.models import tokenizer as _tokenizer
+from openpi.policies import subtask_eval as _subtask_eval
 from openpi.shared import array_typing as at
 from openpi.shared import normalize as _normalize
 
@@ -267,6 +268,55 @@ class TokenizePrompt(DataTransformFn):
 
 
 @dataclasses.dataclass(frozen=True)
+class PseudoSubtaskTargets(DataTransformFn):
+    """Build deterministic pseudo-subtask targets from instruction + episode progress.
+
+    This is intended for optional weak supervision of hierarchical HL text prediction.
+    If `frame_index` / episode length metadata is missing, this falls back to a best-effort
+    deterministic assignment that still yields stable targets.
+    """
+
+    tokenizer: _tokenizer.PaligemmaTokenizer
+    max_subtasks: int = 4
+    # Optional episode length table, keyed by episode index.
+    episode_lengths: Mapping[int, int] | None = None
+
+    def __call__(self, data: DataDict) -> DataDict:
+        if (prompt := data.get("prompt", None)) is None:
+            raise ValueError("Prompt is required")
+        if not isinstance(prompt, str):
+            prompt = prompt.item()
+
+        subtasks = _subtask_eval.split_instruction_to_pseudo_subtasks(prompt, max_subtasks=self.max_subtasks)
+        episode_idx = _to_optional_int(data.get("episode_index"))
+        frame_idx = _to_optional_int(data.get("frame_index"))
+
+        subtask_idx = 0
+        episode_len = None
+        if episode_idx is not None and self.episode_lengths is not None:
+            episode_len = self.episode_lengths.get(episode_idx)
+        if episode_len is not None and frame_idx is not None and episode_len > 0:
+            subtask_idx = _subtask_eval.assign_chunk_to_subtask(
+                min(frame_idx, episode_len - 1),
+                episode_len,
+                len(subtasks),
+            )
+        elif frame_idx is not None:
+            # Fallback when exact episode length is unavailable.
+            num_chunks = max(frame_idx + 1, len(subtasks))
+            subtask_idx = _subtask_eval.assign_chunk_to_subtask(frame_idx, num_chunks, len(subtasks))
+
+        subtask_text = subtasks[subtask_idx]
+        subtask_tokens, subtask_mask = self.tokenizer.tokenize(subtask_text)
+        return {
+            **data,
+            "subtask_index": np.asarray(subtask_idx, dtype=np.int32),
+            "subtask_tokens": subtask_tokens,
+            "subtask_mask": subtask_mask,
+        }
+
+
+@dataclasses.dataclass(frozen=True)
 class TokenizeFASTInputs(DataTransformFn):
     tokenizer: _tokenizer.FASTTokenizer
 
@@ -418,6 +468,16 @@ def apply_tree(
                 raise ValueError(f"Selector key {k} not found in tree")
 
     return unflatten_dict({k: transform(k, v) for k, v in tree.items()})
+
+
+def _to_optional_int(value: object | None) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, np.ndarray):
+        return int(value.item())
+    if hasattr(value, "item"):
+        return int(value.item())
+    return int(value)
 
 
 def pad_to_dim(x: np.ndarray, target_dim: int, axis: int = -1, value: float = 0.0) -> np.ndarray:

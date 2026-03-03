@@ -80,6 +80,18 @@ class LiberoInputs(transforms.DataTransformFn):
         if "prompt" in data:
             inputs["prompt"] = data["prompt"]
 
+        # Optional fields used by hierarchical pseudo-supervised training.
+        for key in (
+            "subtask_tokens",
+            "subtask_mask",
+            "subtask_index",
+            "episode_index",
+            "frame_index",
+            "index",
+        ):
+            if key in data:
+                inputs[key] = data[key]
+
         return inputs
 
 

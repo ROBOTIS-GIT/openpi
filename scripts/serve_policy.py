@@ -36,6 +36,20 @@ class Default:
 
 
 @dataclasses.dataclass
+class HierarchicalArgs:
+    # If true, serve hierarchical policy outputs (actions + predicted subtasks).
+    enable: bool = False
+    # H: number of actions returned per chunk.
+    h: int | None = None
+    # K: replan interval in chunks.
+    k: int = 4
+    # Maximum number of generated subtask tokens.
+    max_subtask_len: int = 16
+    # If true, LL is conditioned on obs + subtask only (no instruction leakage).
+    no_instruction_for_ll: bool = True
+
+
+@dataclasses.dataclass
 class Args:
     """Arguments for the serve_policy script."""
 
@@ -53,6 +67,8 @@ class Args:
 
     # Specifies how to load the policy. If not provided, the default policy for the environment will be used.
     policy: Checkpoint | Default = dataclasses.field(default_factory=Default)
+    # Optional hierarchical inference settings.
+    hierarchical: HierarchicalArgs = dataclasses.field(default_factory=HierarchicalArgs)
 
 
 # Default checkpoints that should be used for each environment.
@@ -76,24 +92,44 @@ DEFAULT_CHECKPOINT: dict[EnvMode, Checkpoint] = {
 }
 
 
-def create_default_policy(env: EnvMode, *, default_prompt: str | None = None) -> _policy.Policy:
+def create_default_policy(
+    env: EnvMode, *, default_prompt: str | None = None, hierarchical: HierarchicalArgs | None = None
+) -> _policy.BasePolicy:
     """Create a default policy for the given environment."""
     if checkpoint := DEFAULT_CHECKPOINT.get(env):
-        return _policy_config.create_trained_policy(
-            _config.get_config(checkpoint.config), checkpoint.dir, default_prompt=default_prompt
-        )
+        train_config = _config.get_config(checkpoint.config)
+        if hierarchical is not None and hierarchical.enable:
+            return _policy_config.create_trained_hierarchical_policy(
+                train_config,
+                checkpoint.dir,
+                default_prompt=default_prompt,
+                action_chunk_horizon=hierarchical.h,
+                hl_replan_interval_chunks=hierarchical.k,
+                max_subtask_len=hierarchical.max_subtask_len,
+                no_instruction_for_ll=hierarchical.no_instruction_for_ll,
+            )
+        return _policy_config.create_trained_policy(train_config, checkpoint.dir, default_prompt=default_prompt)
     raise ValueError(f"Unsupported environment mode: {env}")
 
 
-def create_policy(args: Args) -> _policy.Policy:
+def create_policy(args: Args) -> _policy.BasePolicy:
     """Create a policy from the given arguments."""
     match args.policy:
         case Checkpoint():
-            return _policy_config.create_trained_policy(
-                _config.get_config(args.policy.config), args.policy.dir, default_prompt=args.default_prompt
-            )
+            train_config = _config.get_config(args.policy.config)
+            if args.hierarchical.enable:
+                return _policy_config.create_trained_hierarchical_policy(
+                    train_config,
+                    args.policy.dir,
+                    default_prompt=args.default_prompt,
+                    action_chunk_horizon=args.hierarchical.h,
+                    hl_replan_interval_chunks=args.hierarchical.k,
+                    max_subtask_len=args.hierarchical.max_subtask_len,
+                    no_instruction_for_ll=args.hierarchical.no_instruction_for_ll,
+                )
+            return _policy_config.create_trained_policy(train_config, args.policy.dir, default_prompt=args.default_prompt)
         case Default():
-            return create_default_policy(args.env, default_prompt=args.default_prompt)
+            return create_default_policy(args.env, default_prompt=args.default_prompt, hierarchical=args.hierarchical)
 
 
 def main(args: Args) -> None:

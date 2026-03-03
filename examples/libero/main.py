@@ -1,5 +1,6 @@
 import collections
 import dataclasses
+import json
 import logging
 import math
 import pathlib
@@ -41,6 +42,9 @@ class Args:
     # Utils
     #################################################################################################################
     video_out_path: str = "data/libero/videos"  # Path to save videos
+    # If true, save predicted subtasks from hierarchical server responses.
+    log_subtasks: bool = False
+    subtask_log_path: str = "data/libero/subtasks.jsonl"
 
     seed: int = 7  # Random Seed (for reproducibility)
 
@@ -56,6 +60,7 @@ def eval_libero(args: Args) -> None:
     logging.info(f"Task suite: {args.task_suite_name}")
 
     pathlib.Path(args.video_out_path).mkdir(parents=True, exist_ok=True)
+    subtask_logs: list[dict] = []
 
     if args.task_suite_name == "libero_spatial":
         max_steps = 220  # longest training demo has 193 steps
@@ -141,7 +146,20 @@ def eval_libero(args: Args) -> None:
                         }
 
                         # Query model to get action
-                        action_chunk = client.infer(element)["actions"]
+                        response = client.infer(element)
+                        action_chunk = response["actions"]
+                        if args.log_subtasks and "subtask_text" in response:
+                            subtask_logs.append(
+                                {
+                                    "task_suite": args.task_suite_name,
+                                    "task_id": task_id,
+                                    "episode_idx": episode_idx,
+                                    "timestep": t,
+                                    "task_description": str(task_description),
+                                    "subtask_text": str(response["subtask_text"]),
+                                    "subtask_tokens": np.asarray(response.get("subtask_tokens", [])).tolist(),
+                                }
+                            )
                         assert (
                             len(action_chunk) >= args.replan_steps
                         ), f"We want to replan every {args.replan_steps} steps, but policy only predicts {len(action_chunk)} steps."
@@ -184,6 +202,13 @@ def eval_libero(args: Args) -> None:
 
     logging.info(f"Total success rate: {float(total_successes) / float(total_episodes)}")
     logging.info(f"Total episodes: {total_episodes}")
+    if args.log_subtasks and subtask_logs:
+        out_path = pathlib.Path(args.subtask_log_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        with out_path.open("w") as f:
+            for row in subtask_logs:
+                f.write(json.dumps(row) + "\n")
+        logging.info("Saved %d subtask trace rows to %s", len(subtask_logs), out_path)
 
 
 def _get_libero_env(task, resolution, seed):

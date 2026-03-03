@@ -119,3 +119,43 @@ def test_extract_prompt_from_task():
 
     with pytest.raises(ValueError, match="task_index=2 not found in task mapping"):
         transform({"task_index": 2})
+
+
+class _FakeTokenizer:
+    def __init__(self, max_len: int = 8):
+        self._max_len = max_len
+
+    def tokenize(self, prompt: str, state=None):
+        del state
+        length = min(len(prompt.split()) + 1, self._max_len)
+        toks = np.zeros((self._max_len,), dtype=np.int32)
+        mask = np.zeros((self._max_len,), dtype=bool)
+        toks[:length] = np.arange(1, length + 1, dtype=np.int32)
+        mask[:length] = True
+        return toks, mask
+
+
+def test_pseudo_subtask_targets_uses_episode_progress():
+    transform = _transforms.PseudoSubtaskTargets(
+        tokenizer=_FakeTokenizer(max_len=8),  # type: ignore[arg-type]
+        max_subtasks=4,
+        episode_lengths={7: 100},
+    )
+    out_a = transform(
+        {
+            "prompt": "pick mug then place mug",
+            "episode_index": np.asarray(7),
+            "frame_index": np.asarray(10),
+        }
+    )
+    out_b = transform(
+        {
+            "prompt": "pick mug then place mug",
+            "episode_index": np.asarray(7),
+            "frame_index": np.asarray(90),
+        }
+    )
+
+    assert out_a["subtask_index"] != out_b["subtask_index"]
+    assert out_a["subtask_tokens"].shape == (8,)
+    assert out_a["subtask_mask"].shape == (8,)

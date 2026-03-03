@@ -64,10 +64,12 @@ IMAGE_RESOLUTION = (224, 224)
 #         ...  # Masks for additional views
 #     },
 #     "state": float32[*b, s],  # Low-dimensional robot state
-#     "tokenized_prompt": int32[*b, l],  # Optional, tokenized language prompt
-#     "tokenized_prompt_mask": bool[*b, l],  # Optional, mask for tokenized prompt
-#     "token_ar_mask": int32[*b, l],  # Optional, autoregressive mask for FAST model
-#     "token_loss_mask": bool[*b, l],  # Optional, loss mask for FAST model
+#     "tokenized_prompt": int32[*b, lp],  # Optional, tokenized language prompt
+#     "tokenized_prompt_mask": bool[*b, lp],  # Optional, mask for tokenized prompt
+#     "subtask_tokens": int32[*b, ls],  # Optional, pseudo/GT subtask tokens for HL loss
+#     "subtask_mask": bool[*b, ls],  # Optional, mask for subtask tokens
+#     "token_ar_mask": int32[*b, lp],  # Optional, autoregressive mask for FAST model
+#     "token_loss_mask": bool[*b, lp],  # Optional, loss mask for FAST model
 #
 #      # Actions data.
 #      "actions": float32[*b ah ad]
@@ -76,7 +78,8 @@ IMAGE_RESOLUTION = (224, 224)
 #   *b = batch dimensions
 #   h,w = image height/width
 #   s = state dimension
-#   l = sequence length
+#   lp = prompt sequence length
+#   ls = subtask sequence length
 #
 @at.typecheck
 @struct.dataclass
@@ -95,16 +98,20 @@ class Observation(Generic[ArrayT]):
     state: at.Float[ArrayT, "*b s"]
 
     # Tokenized prompt.
-    tokenized_prompt: at.Int[ArrayT, "*b l"] | None = None
+    tokenized_prompt: at.Int[ArrayT, "*b lp"] | None = None
     # Tokenized prompt mask.
-    tokenized_prompt_mask: at.Bool[ArrayT, "*b l"] | None = None
+    tokenized_prompt_mask: at.Bool[ArrayT, "*b lp"] | None = None
+    # Optional subtask tokens (for hierarchical HL auxiliary training).
+    subtask_tokens: at.Int[ArrayT, "*b ls"] | None = None
+    # Optional mask for subtask tokens.
+    subtask_mask: at.Bool[ArrayT, "*b ls"] | None = None
 
     # pi0-fast model specific fields.
 
     # Token auto-regressive mask (for FAST autoregressive model).
-    token_ar_mask: at.Int[ArrayT, "*b l"] | None = None
+    token_ar_mask: at.Int[ArrayT, "*b lp"] | None = None
     # Token loss mask (for FAST autoregressive model).
-    token_loss_mask: at.Bool[ArrayT, "*b l"] | None = None
+    token_loss_mask: at.Bool[ArrayT, "*b lp"] | None = None
 
     @classmethod
     def from_dict(cls, data: at.PyTree[ArrayT]) -> "Observation[ArrayT]":
@@ -112,6 +119,9 @@ class Observation(Generic[ArrayT]):
         # Ensure that tokenized_prompt and tokenized_prompt_mask are provided together.
         if ("tokenized_prompt" in data) != ("tokenized_prompt_mask" in data):
             raise ValueError("tokenized_prompt and tokenized_prompt_mask must be provided together.")
+        # Ensure that subtask_tokens and subtask_mask are provided together.
+        if ("subtask_tokens" in data) != ("subtask_mask" in data):
+            raise ValueError("subtask_tokens and subtask_mask must be provided together.")
         # If images are uint8, convert them to [-1, 1] float32.
         for key in data["image"]:
             if data["image"][key].dtype == np.uint8:
@@ -124,6 +134,8 @@ class Observation(Generic[ArrayT]):
             state=data["state"],
             tokenized_prompt=data.get("tokenized_prompt"),
             tokenized_prompt_mask=data.get("tokenized_prompt_mask"),
+            subtask_tokens=data.get("subtask_tokens"),
+            subtask_mask=data.get("subtask_mask"),
             token_ar_mask=data.get("token_ar_mask"),
             token_loss_mask=data.get("token_loss_mask"),
         )
@@ -203,6 +215,8 @@ def preprocess_observation(
         state=observation.state,
         tokenized_prompt=observation.tokenized_prompt,
         tokenized_prompt_mask=observation.tokenized_prompt_mask,
+        subtask_tokens=observation.subtask_tokens,
+        subtask_mask=observation.subtask_mask,
         token_ar_mask=observation.token_ar_mask,
         token_loss_mask=observation.token_loss_mask,
     )

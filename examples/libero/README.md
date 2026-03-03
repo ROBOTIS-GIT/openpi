@@ -34,6 +34,12 @@ export SERVER_ARGS="--env LIBERO policy:checkpoint --policy.config pi05_libero -
 export CLIENT_ARGS="--args.task-suite-name libero_10"
 ```
 
+To log predicted subtasks from hierarchical policy responses:
+
+```bash
+export CLIENT_ARGS="--args.task-suite-name libero_10 --args.log-subtasks --args.subtask-log-path data/libero/subtasks.jsonl"
+```
+
 ## Without Docker (not recommended)
 
 Terminal window 1:

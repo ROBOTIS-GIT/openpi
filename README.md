@@ -117,6 +117,113 @@ We provide detailed step-by-step examples for running inference of our pre-train
 
 **Test inference without a robot**: We provide a [script](examples/simple_client/README.md) for testing inference without a robot. This script will generate a random observation and run inference with the model. See [here](examples/simple_client/README.md) for more details.
 
+### Hierarchical Inference Scaffolding (Experimental)
+
+We provide a paper-level hierarchical inference scaffold in `openpi.policies.hierarchical_policy`:
+
+- High-level (HL): predict subtask tokens from `(obs, instruction)`
+- Low-level (LL): predict action chunks from `(obs, subtask)`
+- Scheduler: update HL every `K` chunks, execute `H` actions/chunk
+
+```python
+import jax
+from openpi.policies import hierarchical_policy as hp
+
+# model is any loaded JAX pi0/pi0.5 style model with sample_actions(...)
+hier = hp.PiHierarchicalPolicy(
+    model,
+    config=hp.HierarchicalPolicyConfig(
+        action_chunk_horizon=16,       # H
+        hl_replan_interval_chunks=4,   # K
+        max_subtask_len=12,
+        no_instruction_for_ll=True,
+    ),
+)
+runner = hp.HierarchicalPolicyRunner(hier)
+
+rollout = runner.run_rollout(
+    jax.random.key(0),
+    observation=observation,              # openpi.models.model.Observation
+    instruction_tokens=instruction_tokens,
+    instruction_mask=instruction_mask,
+    num_chunks=6,
+)
+print(rollout.actions.shape)  # [B, 6 * H, action_dim]
+```
+
+Run tests:
+
+```bash
+uv run pytest src/openpi/policies/hierarchical_policy_test.py
+```
+
+Serve hierarchical policy via websocket:
+
+```bash
+uv run scripts/serve_policy.py \
+  --env LIBERO \
+  --hierarchical.enable \
+  --hierarchical.h 10 \
+  --hierarchical.k 4 \
+  --hierarchical.max-subtask-len 16 \
+  --hierarchical.no-instruction-for-ll
+```
+
+Run offline A/B + pseudo-subtask evaluation on `physical-intelligence/libero`:
+
+```bash
+uv run scripts/eval_hierarchical_offline.py \
+  --config-name pi05_libero \
+  --checkpoint-dir gs://openpi-assets/checkpoints/pi05_libero \
+  --num-samples 512 \
+  --progress-every 8 \
+  --output-dir eval/hierarchical_offline
+```
+
+Track run progress in another terminal:
+
+```bash
+tail -f eval/hierarchical_offline/progress.jsonl
+```
+
+Optional Phase-2 pilot (pseudo-supervised HL subtask loss on LIBERO):
+
+```bash
+HF_ENDPOINT=https://huggingface.co uv run scripts/train.py pi05_libero_hl_pseudo \
+  --exp-name=hl_pseudo_pilot \
+  --overwrite
+```
+
+This keeps LL training active and adds an auxiliary HL loss:
+`loss = ll_loss + hl_loss_weight * hl_loss` (defaults: `hl_loss_weight=0.2`, `hl_max_subtask_len=16`).
+
+If you hit GPU OOM on single-GPU runs, use the low-memory variant:
+
+```bash
+HF_ENDPOINT=https://huggingface.co UV_CACHE_DIR=/tmp/uv-cache uv run scripts/train.py pi05_libero_hl_pseudo_low_mem \
+  --exp-name=hl_pseudo_pilot_low_mem \
+  --overwrite
+```
+
+Paper-strict LL pilot (LL trained with subtask-only conditioning):
+
+```bash
+HF_ENDPOINT=https://huggingface.co UV_CACHE_DIR=/tmp/uv-cache \
+uv run scripts/train.py pi05_libero_hl_pseudo_low_mem_paper_strict \
+  --exp-name=hl_pseudo_paper_strict_pilot \
+  --overwrite \
+  --weight-loader.params-path /home/hc/Desktop/openpi/checkpoints/pi05_libero_hl_pseudo_low_mem/hl_pseudo_pilot_low_mem/4999/params
+```
+
+If LL action error remains high, run a mixed-conditioning pilot:
+
+```bash
+HF_ENDPOINT=https://huggingface.co UV_CACHE_DIR=/tmp/uv-cache \
+uv run scripts/train.py pi05_libero_hl_pseudo_low_mem_mixed_pilot \
+  --exp-name=hl_pseudo_mixed_pilot \
+  --overwrite \
+  --weight-loader.params-path /home/hc/Desktop/openpi/checkpoints/pi05_libero_hl_pseudo_low_mem/hl_pseudo_pilot_low_mem/4999/params
+```
 
 
 

@@ -17,6 +17,7 @@ import tqdm_loggable.auto as tqdm
 import wandb
 
 import openpi.models.model as _model
+import openpi.policies.hierarchical_policy as _hierarchical_policy
 import openpi.shared.array_typing as at
 import openpi.shared.nnx_utils as nnx_utils
 import openpi.training.checkpoints as _checkpoints
@@ -26,6 +27,129 @@ import openpi.training.optimizer as _optimizer
 import openpi.training.sharding as sharding
 import openpi.training.utils as training_utils
 import openpi.training.weight_loaders as _weight_loaders
+
+
+def _coerce_metric_value(value: Any) -> float | str:
+    """Convert metric leaf values to Python scalars for stable logging."""
+    if isinstance(value, (int, float, np.number)):
+        return float(value)
+    if hasattr(value, "shape") and hasattr(value, "dtype"):
+        arr = np.asarray(value)
+        if arr.shape == () and np.issubdtype(arr.dtype, np.number):
+            return float(arr)
+    return str(value)
+
+
+@at.typecheck
+def _pad_or_truncate_prompt(
+    tokens: at.Int[at.Array, "b l"],
+    mask: at.Bool[at.Array, "b l"],
+    max_len: int,
+) -> tuple[at.Int[at.Array, "b m"], at.Bool[at.Array, "b m"]]:
+    if max_len <= 0:
+        raise ValueError(f"max_len must be > 0, got {max_len}.")
+
+    seq_len = tokens.shape[1]
+    if seq_len == max_len:
+        return tokens, mask
+    if seq_len > max_len:
+        return tokens[:, :max_len], mask[:, :max_len]
+
+    pad = max_len - seq_len
+    padded_tokens = jnp.pad(tokens, ((0, 0), (0, pad)), mode="constant", constant_values=0)
+    padded_mask = jnp.pad(mask, ((0, 0), (0, pad)), mode="constant", constant_values=False)
+    return padded_tokens, padded_mask
+
+
+@at.typecheck
+def _subtask_prompt_only(
+    subtask_tokens: at.Int[at.Array, "b l"],
+    subtask_mask: at.Bool[at.Array, "b l"],
+    max_len: int,
+) -> tuple[at.Int[at.Array, "b m"], at.Bool[at.Array, "b m"]]:
+    # Keep subtask tokens at the front of the sequence and pad with masked zeros.
+    return _pad_or_truncate_prompt(jnp.where(subtask_mask, subtask_tokens, 0), subtask_mask, max_len)
+
+
+@at.typecheck
+def _instruction_plus_subtask_prompt(
+    instruction_tokens: at.Int[at.Array, "b li"],
+    instruction_mask: at.Bool[at.Array, "b li"],
+    subtask_tokens: at.Int[at.Array, "b ls"],
+    subtask_mask: at.Bool[at.Array, "b ls"],
+    max_len: int,
+) -> tuple[at.Int[at.Array, "b l"], at.Bool[at.Array, "b l"]]:
+    # Pack instruction valid tokens first, then append subtask valid tokens into remaining budget.
+    out_tokens, out_mask = _pad_or_truncate_prompt(
+        jnp.where(instruction_mask, instruction_tokens, 0), instruction_mask, max_len
+    )
+    bsz = out_tokens.shape[0]
+    instr_len = jnp.sum(out_mask, axis=1).astype(jnp.int32)
+    subtask_rank = jnp.cumsum(subtask_mask.astype(jnp.int32), axis=1) - 1
+    batch_ix = jnp.arange(bsz, dtype=jnp.int32)
+
+    for j in range(subtask_tokens.shape[1]):
+        pos = instr_len + subtask_rank[:, j]
+        clipped = jnp.clip(pos, 0, max_len - 1)
+        valid = jnp.logical_and(subtask_mask[:, j], pos < max_len)
+
+        current_tokens = out_tokens[batch_ix, clipped]
+        next_tokens = jnp.where(valid, subtask_tokens[:, j], current_tokens)
+        out_tokens = out_tokens.at[batch_ix, clipped].set(next_tokens)
+
+        current_mask = out_mask[batch_ix, clipped]
+        next_mask = jnp.where(valid, jnp.ones_like(current_mask, dtype=jnp.bool_), current_mask)
+        out_mask = out_mask.at[batch_ix, clipped].set(next_mask)
+
+    return out_tokens, out_mask
+
+
+def _build_ll_training_observation(
+    config: _config.TrainConfig,
+    observation: _model.Observation,
+    cond_rng: at.KeyArrayLike,
+    *,
+    max_token_len: int,
+) -> _model.Observation:
+    mode = config.ll_conditioning_mode
+    if mode == "instruction":
+        return observation
+
+    if observation.subtask_tokens is None or observation.subtask_mask is None:
+        raise ValueError(
+            f"ll_conditioning_mode={mode} requires subtask_tokens/subtask_mask in the batch. "
+            "Enable pseudo-subtask targets in data config."
+        )
+
+    subtask_tokens, subtask_mask = _subtask_prompt_only(observation.subtask_tokens, observation.subtask_mask, max_token_len)
+
+    if mode == "subtask_only":
+        return dataclasses.replace(observation, tokenized_prompt=subtask_tokens, tokenized_prompt_mask=subtask_mask)
+
+    if observation.tokenized_prompt is None or observation.tokenized_prompt_mask is None:
+        return dataclasses.replace(observation, tokenized_prompt=subtask_tokens, tokenized_prompt_mask=subtask_mask)
+
+    instruction_tokens, instruction_mask = _pad_or_truncate_prompt(
+        observation.tokenized_prompt, observation.tokenized_prompt_mask, max_token_len
+    )
+    if mode == "instruction_plus_subtask":
+        merged_tokens, merged_mask = _instruction_plus_subtask_prompt(
+            instruction_tokens,
+            instruction_mask,
+            observation.subtask_tokens,
+            observation.subtask_mask,
+            max_token_len,
+        )
+        return dataclasses.replace(observation, tokenized_prompt=merged_tokens, tokenized_prompt_mask=merged_mask)
+
+    if mode == "mixed":
+        # Per-example random choice between instruction prompt and subtask-only prompt.
+        use_subtask = jax.random.bernoulli(cond_rng, p=0.5, shape=(instruction_tokens.shape[0], 1))
+        mixed_tokens = jnp.where(use_subtask, subtask_tokens, instruction_tokens)
+        mixed_mask = jnp.where(use_subtask, subtask_mask, instruction_mask)
+        return dataclasses.replace(observation, tokenized_prompt=mixed_tokens, tokenized_prompt_mask=mixed_mask)
+
+    raise ValueError(f"Unknown ll_conditioning_mode: {mode}")
 
 
 def init_logging():
@@ -79,6 +203,76 @@ def _load_weights_and_validate(loader: _weight_loaders.WeightLoader, params_shap
     return traverse_util.unflatten_dict(
         {k: v for k, v in traverse_util.flatten_dict(loaded_params).items() if not isinstance(v, jax.ShapeDtypeStruct)}
     )
+
+
+@at.typecheck
+def _compute_hl_subtask_loss(
+    config: _config.TrainConfig,
+    model: _model.BaseModel,
+    rng: at.KeyArrayLike,
+    observation: _model.Observation,
+) -> at.Float[at.Array, ""]:
+    """Optional HL pseudo-supervised CE loss. Returns 0 when disabled or targets missing."""
+    if not config.enable_hl_subtask_loss:
+        return jnp.asarray(0.0, dtype=jnp.float32)
+    if (
+        observation.tokenized_prompt is None
+        or observation.tokenized_prompt_mask is None
+        or observation.subtask_tokens is None
+        or observation.subtask_mask is None
+    ):
+        return jnp.asarray(0.0, dtype=jnp.float32)
+    if config.hl_loss_weight == 0:
+        return jnp.asarray(0.0, dtype=jnp.float32)
+
+    # Optional memory control: compute HL loss on a small slice of the batch.
+    if config.hl_loss_subsample_batch is not None:
+        hl_batch = min(config.hl_loss_subsample_batch, observation.state.shape[0])
+        if hl_batch < observation.state.shape[0]:
+            observation = _model.Observation(
+                images={k: v[:hl_batch] for k, v in observation.images.items()},
+                image_masks={k: v[:hl_batch] for k, v in observation.image_masks.items()},
+                state=observation.state[:hl_batch],
+                tokenized_prompt=observation.tokenized_prompt[:hl_batch],
+                tokenized_prompt_mask=observation.tokenized_prompt_mask[:hl_batch],
+                subtask_tokens=observation.subtask_tokens[:hl_batch],
+                subtask_mask=observation.subtask_mask[:hl_batch],
+                token_ar_mask=(
+                    observation.token_ar_mask[:hl_batch] if observation.token_ar_mask is not None else None
+                ),
+                token_loss_mask=(
+                    observation.token_loss_mask[:hl_batch] if observation.token_loss_mask is not None else None
+                ),
+            )
+
+    decode_len = min(config.hl_max_subtask_len, observation.subtask_tokens.shape[1])
+    target_tokens = observation.subtask_tokens[:, :decode_len]
+    target_mask = observation.subtask_mask[:, :decode_len]
+
+    hier_policy = _hierarchical_policy.PiHierarchicalPolicy(
+        model,
+        config=_hierarchical_policy.HierarchicalPolicyConfig(
+            action_chunk_horizon=model.action_horizon,
+            max_subtask_len=decode_len,
+            no_instruction_for_ll=True,
+        ),
+    )
+    logits = hier_policy.subtask_logits(
+        rng,
+        observation,
+        observation.tokenized_prompt,
+        observation.tokenized_prompt_mask,
+        max_subtask_len=decode_len,
+        teacher_forcing_tokens=target_tokens,
+        teacher_forcing_mask=target_mask,
+    )
+
+    target_tokens = jnp.where(target_mask, target_tokens, 0)
+    log_probs = jax.nn.log_softmax(logits, axis=-1)
+    token_logp = jnp.take_along_axis(log_probs, target_tokens[..., None], axis=-1)[..., 0]
+    nll = -token_logp * target_mask.astype(logits.dtype)
+    denom = jnp.clip(jnp.sum(target_mask.astype(logits.dtype)), 1.0)
+    return jnp.sum(nll) / denom
 
 
 @at.typecheck
@@ -144,18 +338,39 @@ def train_step(
     model.train()
 
     @at.typecheck
-    def loss_fn(
-        model: _model.BaseModel, rng: at.KeyArrayLike, observation: _model.Observation, actions: _model.Actions
-    ):
-        chunked_loss = model.compute_loss(rng, observation, actions, train=True)
+    def ll_loss_fn(
+        model: _model.BaseModel, ll_rng: at.KeyArrayLike, observation: _model.Observation, actions: _model.Actions
+    ) -> at.Float[at.Array, ""]:
+        chunked_loss = model.compute_loss(ll_rng, observation, actions, train=True)
         return jnp.mean(chunked_loss)
+
+    @at.typecheck
+    def hl_loss_fn(
+        model: _model.BaseModel, hl_rng: at.KeyArrayLike, observation: _model.Observation
+    ) -> at.Float[at.Array, ""]:
+        return _compute_hl_subtask_loss(config, model, hl_rng, observation)
 
     train_rng = jax.random.fold_in(rng, state.step)
     observation, actions = batch
+    ll_rng, hl_rng, ll_cond_rng = jax.random.split(train_rng, 3)
+    ll_observation = _build_ll_training_observation(
+        config,
+        observation,
+        ll_cond_rng,
+        max_token_len=model.max_token_len,
+    )
 
     # Filter out frozen params.
     diff_state = nnx.DiffState(0, config.trainable_filter)
-    loss, grads = nnx.value_and_grad(loss_fn, argnums=diff_state)(model, train_rng, observation, actions)
+    ll_loss, ll_grads = nnx.value_and_grad(ll_loss_fn, argnums=diff_state)(model, ll_rng, ll_observation, actions)
+
+    hl_loss = jnp.asarray(0.0, dtype=ll_loss.dtype)
+    if config.enable_hl_subtask_loss and config.hl_loss_weight > 0:
+        hl_loss, hl_grads = nnx.value_and_grad(hl_loss_fn, argnums=diff_state)(model, hl_rng, observation)
+        grads = jax.tree.map(lambda g_ll, g_hl: g_ll + config.hl_loss_weight * g_hl, ll_grads, hl_grads)
+    else:
+        grads = ll_grads
+    loss = ll_loss + config.hl_loss_weight * hl_loss
 
     params = state.params.filter(config.trainable_filter)
     updates, new_opt_state = state.tx.update(grads, state.opt_state, params)
@@ -185,6 +400,8 @@ def train_step(
     )
     info = {
         "loss": loss,
+        "ll_loss": ll_loss,
+        "hl_loss": hl_loss,
         "grad_norm": optax.global_norm(grads),
         "param_norm": optax.global_norm(kernel_params),
     }
@@ -244,7 +461,8 @@ def main(config: _config.TrainConfig):
         functools.partial(train_step, config),
         in_shardings=(replicated_sharding, train_state_sharding, data_sharding),
         out_shardings=(train_state_sharding, replicated_sharding),
-        donate_argnums=(1,),
+        # Donate state and batch buffers to reduce peak memory across steps.
+        donate_argnums=(1, 2),
     )
 
     start_step = int(train_state.step)
@@ -259,13 +477,19 @@ def main(config: _config.TrainConfig):
     for step in pbar:
         with sharding.set_mesh(mesh):
             train_state, info = ptrain_step(train_rng, train_state, batch)
+        # Ensure previous step compute is finished before moving the next batch to device.
+        # This avoids transient overlap peaks that can OOM on single-GPU runs.
+        jax.block_until_ready(info["loss"])
         infos.append(info)
         if step % config.log_interval == 0:
             stacked_infos = common_utils.stack_forest(infos)
             reduced_info = jax.device_get(jax.tree.map(jnp.mean, stacked_infos))
-            info_str = ", ".join(f"{k}={v:.4f}" for k, v in reduced_info.items())
+            reduced_info = {k: _coerce_metric_value(v) for k, v in reduced_info.items()}
+            info_str = ", ".join(
+                f"{k}={v:.4f}" if isinstance(v, float) else f"{k}={v}" for k, v in reduced_info.items()
+            )
             pbar.write(f"Step {step}: {info_str}")
-            wandb.log(reduced_info, step=step)
+            wandb.log({k: v for k, v in reduced_info.items() if isinstance(v, float)}, step=step)
             infos = []
         batch = next(data_iter)
 

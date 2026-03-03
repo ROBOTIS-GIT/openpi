@@ -47,6 +47,19 @@ class PaligemmaTokenizer:
 
         return np.asarray(tokens), np.asarray(mask)
 
+    def decode(self, tokens: np.ndarray | list[int], mask: np.ndarray | None = None) -> str:
+        """Decode token IDs to text."""
+        token_ids = np.asarray(tokens).astype(np.int32)
+        if mask is not None:
+            token_ids = token_ids[np.asarray(mask).astype(bool)]
+        # Stop at EOS token if present to avoid decoding trailing padding/garbage.
+        eos_idx = np.where(token_ids == 1)[0]
+        if eos_idx.size > 0:
+            token_ids = token_ids[: eos_idx[0]]
+        if token_ids.size == 0:
+            return ""
+        return self._tokenizer.decode(token_ids.tolist()).strip()
+
 
 class FASTTokenizer:
     def __init__(self, max_len: int = 256, fast_tokenizer_path: str = "physical-intelligence/fast"):

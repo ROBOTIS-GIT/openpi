@@ -4,7 +4,9 @@ import abc
 from collections.abc import Sequence
 import dataclasses
 import difflib
+import json
 import logging
+import os
 import pathlib
 from typing import Any, Literal, Protocol, TypeAlias
 
@@ -30,8 +32,36 @@ import openpi.training.weight_loaders as weight_loaders
 import openpi.transforms as _transforms
 
 ModelType: TypeAlias = _model.ModelType
+LLConditioningMode: TypeAlias = Literal["instruction", "subtask_only", "instruction_plus_subtask", "mixed"]
 # Work around a tyro issue with using nnx.filterlib.Filter directly.
 Filter: TypeAlias = nnx.filterlib.Filter
+
+
+def _load_episode_lengths(
+    repo_id: str | None,
+    *,
+    explicit_path: str | None = None,
+) -> dict[int, int] | None:
+    """Loads episode lengths from LeRobot metadata if available."""
+    if explicit_path is not None:
+        episodes_path = pathlib.Path(explicit_path)
+    elif repo_id is not None:
+        hf_home = pathlib.Path(os.environ.get("HF_HOME", pathlib.Path.home() / ".cache" / "huggingface"))
+        episodes_path = hf_home / "lerobot" / repo_id / "meta" / "episodes.jsonl"
+    else:
+        return None
+
+    if not episodes_path.exists():
+        logging.info(f"Episode metadata not found at {episodes_path}, pseudo-subtask targets will use fallback mapping.")
+        return None
+
+    lengths: dict[int, int] = {}
+    with episodes_path.open() as f:
+        for line in f:
+            row = json.loads(line)
+            lengths[int(row["episode_index"])] = int(row["length"])
+    logging.info(f"Loaded {len(lengths)} episode lengths from {episodes_path}")
+    return lengths
 
 
 @dataclasses.dataclass(frozen=True)
@@ -287,6 +317,12 @@ class LeRobotLiberoDataConfig(DataConfigFactory):
     """
 
     extra_delta_transform: bool = False
+    # Optional Phase-2 path: weak pseudo-subtask targets for HL supervision.
+    generate_pseudo_subtask_targets: bool = False
+    pseudo_subtask_max_len: int = 16
+    pseudo_subtask_max_subtasks: int = 4
+    # Optional override for episodes.jsonl path; if not provided we try HF cache auto-detection.
+    pseudo_subtask_episode_lengths_path: str | None = None
 
     @override
     def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
@@ -307,6 +343,9 @@ class LeRobotLiberoDataConfig(DataConfigFactory):
                         "observation/state": "state",
                         "actions": "actions",
                         "prompt": "prompt",
+                        "episode_index": "episode_index",
+                        "frame_index": "frame_index",
+                        "index": "index",
                     }
                 )
             ]
@@ -318,8 +357,22 @@ class LeRobotLiberoDataConfig(DataConfigFactory):
         # We defined these transforms in `libero_policy.py`. You can check the detailed comments there for
         # how to modify the transforms to match your dataset. Once you created your own transforms, you can
         # replace the transforms below with your own.
+        input_transforms: list[_transforms.DataTransformFn] = []
+        if self.generate_pseudo_subtask_targets:
+            episode_lengths = _load_episode_lengths(
+                self.repo_id if self.repo_id is not tyro.MISSING else None,
+                explicit_path=self.pseudo_subtask_episode_lengths_path,
+            )
+            input_transforms.append(
+                _transforms.PseudoSubtaskTargets(
+                    _tokenizer.PaligemmaTokenizer(max_len=self.pseudo_subtask_max_len),
+                    max_subtasks=self.pseudo_subtask_max_subtasks,
+                    episode_lengths=episode_lengths,
+                )
+            )
+        input_transforms.append(libero_policy.LiberoInputs(model_type=model_config.model_type))
         data_transforms = _transforms.Group(
-            inputs=[libero_policy.LiberoInputs(model_type=model_config.model_type)],
+            inputs=input_transforms,
             outputs=[libero_policy.LiberoOutputs()],
         )
 
@@ -510,6 +563,16 @@ class TrainConfig:
     # Number of train steps (batches) to run.
     num_train_steps: int = 30_000
 
+    # Optional HL pseudo-supervised loss (Phase-2). Backward-compatible: disabled by default.
+    enable_hl_subtask_loss: bool = False
+    hl_loss_weight: float = 0.2
+    hl_max_subtask_len: int = 16
+    # If set, compute HL loss only on the first N batch elements to bound memory.
+    hl_loss_subsample_batch: int | None = None
+    # LL prompt conditioning mode used during action-loss training.
+    # "instruction" (default) preserves legacy behavior.
+    ll_conditioning_mode: LLConditioningMode = "instruction"
+
     # How often (in steps) to log training metrics.
     log_interval: int = 100
     # How often (in steps) to save checkpoints.
@@ -554,6 +617,17 @@ class TrainConfig:
     def __post_init__(self) -> None:
         if self.resume and self.overwrite:
             raise ValueError("Cannot resume and overwrite at the same time.")
+        if self.hl_loss_weight < 0:
+            raise ValueError(f"hl_loss_weight must be >= 0, got {self.hl_loss_weight}.")
+        if self.hl_max_subtask_len <= 0:
+            raise ValueError(f"hl_max_subtask_len must be > 0, got {self.hl_max_subtask_len}.")
+        if self.hl_loss_subsample_batch is not None and self.hl_loss_subsample_batch <= 0:
+            raise ValueError(f"hl_loss_subsample_batch must be > 0, got {self.hl_loss_subsample_batch}.")
+        valid_modes = ("instruction", "subtask_only", "instruction_plus_subtask", "mixed")
+        if self.ll_conditioning_mode not in valid_modes:
+            raise ValueError(
+                f"ll_conditioning_mode must be one of {valid_modes}, got {self.ll_conditioning_mode}."
+            )
 
 
 # Use `get_config` if you need to get a config by name in your code.
@@ -760,6 +834,175 @@ _CONFIGS = [
         weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
         pytorch_weight_path="/path/to/your/pytorch_weight_path",
         num_train_steps=30_000,
+    ),
+    TrainConfig(
+        name="pi05_libero_hl_pseudo",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=10, discrete_state_input=False),
+        data=LeRobotLiberoDataConfig(
+            repo_id="physical-intelligence/libero",
+            assets=AssetsConfig(
+                assets_dir="gs://openpi-assets/checkpoints/pi05_libero/assets",
+                asset_id="physical-intelligence/libero",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+            generate_pseudo_subtask_targets=True,
+            pseudo_subtask_max_len=16,
+            pseudo_subtask_max_subtasks=4,
+        ),
+        batch_size=256,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        enable_hl_subtask_loss=True,
+        hl_loss_weight=0.2,
+        hl_max_subtask_len=16,
+        num_train_steps=5_000,
+    ),
+    TrainConfig(
+        # Single-GPU friendly variant of HL pseudo-supervised pilot.
+        name="pi05_libero_hl_pseudo_low_mem",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_horizon=10,
+            discrete_state_input=False,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ),
+        data=LeRobotLiberoDataConfig(
+            repo_id="physical-intelligence/libero",
+            assets=AssetsConfig(
+                assets_dir="gs://openpi-assets/checkpoints/pi05_libero/assets",
+                asset_id="physical-intelligence/libero",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+            generate_pseudo_subtask_targets=True,
+            pseudo_subtask_max_len=16,
+            pseudo_subtask_max_subtasks=4,
+        ),
+        batch_size=2,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=1_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        # Disable EMA to reduce memory footprint.
+        ema_decay=None,
+        # Freeze base weights and train LoRA adapters only.
+        freeze_filter=pi0_config.Pi0Config(
+            pi05=True,
+            action_horizon=10,
+            discrete_state_input=False,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ).get_freeze_filter(),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        enable_hl_subtask_loss=True,
+        hl_loss_weight=0.2,
+        hl_max_subtask_len=4,
+        hl_loss_subsample_batch=1,
+        num_train_steps=5_000,
+    ),
+    TrainConfig(
+        # Paper-strict LL pilot: LL is trained with subtask-only conditioning.
+        name="pi05_libero_hl_pseudo_low_mem_paper_strict",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_horizon=10,
+            discrete_state_input=False,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ),
+        data=LeRobotLiberoDataConfig(
+            repo_id="physical-intelligence/libero",
+            assets=AssetsConfig(
+                assets_dir="gs://openpi-assets/checkpoints/pi05_libero/assets",
+                asset_id="physical-intelligence/libero",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+            generate_pseudo_subtask_targets=True,
+            pseudo_subtask_max_len=16,
+            pseudo_subtask_max_subtasks=4,
+        ),
+        batch_size=2,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=1_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=None,
+        freeze_filter=pi0_config.Pi0Config(
+            pi05=True,
+            action_horizon=10,
+            discrete_state_input=False,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ).get_freeze_filter(),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        enable_hl_subtask_loss=True,
+        hl_loss_weight=0.2,
+        hl_max_subtask_len=4,
+        hl_loss_subsample_batch=1,
+        ll_conditioning_mode="subtask_only",
+        num_train_steps=2_000,
+    ),
+    TrainConfig(
+        # Mixed LL pilot: blend instruction and subtask-only LL conditioning.
+        name="pi05_libero_hl_pseudo_low_mem_mixed_pilot",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_horizon=10,
+            discrete_state_input=False,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ),
+        data=LeRobotLiberoDataConfig(
+            repo_id="physical-intelligence/libero",
+            assets=AssetsConfig(
+                assets_dir="gs://openpi-assets/checkpoints/pi05_libero/assets",
+                asset_id="physical-intelligence/libero",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+            generate_pseudo_subtask_targets=True,
+            pseudo_subtask_max_len=16,
+            pseudo_subtask_max_subtasks=4,
+        ),
+        batch_size=2,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=1_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=None,
+        freeze_filter=pi0_config.Pi0Config(
+            pi05=True,
+            action_horizon=10,
+            discrete_state_input=False,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ).get_freeze_filter(),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        enable_hl_subtask_loss=True,
+        hl_loss_weight=0.1,
+        hl_max_subtask_len=4,
+        hl_loss_subsample_batch=1,
+        ll_conditioning_mode="mixed",
+        num_train_steps=2_000,
     ),
     #
     # Fine-tuning Aloha configs.
